@@ -1,0 +1,543 @@
+
+
+/*
+// WiFi credentials
+const char* ssid = "EEE lab";           // Replace with your WiFi name
+const char* password = "soponabdullah";    // Replace with your WiFi password
+
+// ThingSpeak settings
+unsigned long channelID = 3149661;              // Replace with your Channel ID
+const char* writeAPIKey = "1RMGP8SWKKFB48VT"; // Replace with your Write API Key
+*/
+/*
+ * IoT Smart Irrigation System v1 - With Cuckoo Search Algorithm
+ * ESP8266 + ThingSpeak + Relay Control + Cuckoo Search
+ * Sensors: Soil Moisture + Temperature (DHT22)
+ * 
+ * Features:
+ * - Real-time sensor monitoring
+ * - Automated pump control with hysteresis
+ * - Cuckoo Search algorithm for optimal crop selection
+ * - ThingSpeak cloud integration
+ * - LCD display with status
+ */
+
+// Include required libraries
+#include <ESP8266WiFi.h>
+#include <ThingSpeak.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <math.h>
+
+// ==================== WiFi & ThingSpeak Configuration ====================
+const char* ssid = "EEE lab";
+const char* password = "soponabdullah";
+unsigned long channelID = 3149661;
+const char* writeAPIKey = "1RMGP8SWKKFB48VT";
+
+// ==================== Pin Definitions ====================
+#define MOISTURE_PIN A0
+#define DHT_PIN 14        // D5
+#define RELAY_PIN 12      // D6
+#define DHT_TYPE DHT22
+
+// ==================== Sensor Objects ====================
+DHT dht(DHT_PIN, DHT_TYPE);
+WiFiClient client;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ==================== Threshold Values ====================
+const int DRY_SOIL_THRESHOLD = 700;
+const int WET_SOIL_THRESHOLD = 400;
+
+// ==================== Timing Variables ====================
+unsigned long lastUpdate = 0;
+unsigned long lastCSUpdate = 0;
+const unsigned long updateInterval = 20000;        // ThingSpeak update: 20 seconds
+const unsigned long csUpdateInterval = 300000;     // CS algorithm: 5 minutes
+
+// ==================== Cuckoo Search Parameters ====================
+#define NUM_NESTS 15
+#define MAX_ITERATIONS 50
+#define DISCOVERY_RATE 0.25
+#define LEVY_EXPONENT 1.5
+
+// ==================== Crop Database ====================
+struct Crop {
+    const char* name;
+    int moistureMin;
+    int moistureMax;
+    float tempMin;
+    float tempMax;
+    float waterRequirement;
+    float yieldFactor;
+};
+
+Crop cropDatabase[] = {
+    {"Tomato",   400, 600, 18.0, 27.0, 2.5, 1.0},
+    {"Lettuce",  300, 500, 15.0, 20.0, 1.5, 0.8},
+    {"Rice",     200, 400, 25.0, 35.0, 3.5, 1.2},
+    {"Wheat",    500, 700, 12.0, 25.0, 2.0, 0.9},
+    {"Corn",     450, 650, 16.0, 30.0, 3.0, 1.1},
+    {"Cucumber", 350, 550, 18.0, 28.0, 2.8, 1.0},
+    {"Carrot",   500, 700, 16.0, 24.0, 1.8, 0.85},
+    {"Beans",    400, 600, 20.0, 30.0, 2.2, 0.95}
+};
+
+const int NUM_CROPS = sizeof(cropDatabase) / sizeof(Crop);
+
+// ==================== Global Variables ====================
+String recommendedCrop = "Analyzing";
+float optimalWaterAmount = 0;
+int currentMoisture = 0;
+float currentTemperature = 0;
+
+// ==================== Function Prototypes ====================
+void connectWiFi();
+int readMoisture();
+bool controlPump(int moisture);
+void displayLCD(int moisture, float temp);
+void sendToThingSpeak(int moisture, float temp, bool pump);
+void runCuckooSearch();
+float calculateFitness(int cropIndex, int moisture, float temp);
+float levyFlight();
+
+// ==================== SETUP ====================
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  
+  Serial.println("\n\n========================================");
+  Serial.println("  IoT Smart Irrigation System v1");
+  Serial.println("  with Cuckoo Search Algorithm");
+  Serial.println("========================================\n");
+  
+  // Initialize pins
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  Serial.println("[OK] Relay initialized - Pump OFF");
+  
+  // Initialize DHT sensor
+  dht.begin();
+  delay(1000);
+  Serial.println("[OK] DHT22 sensor initialized");
+  
+  // Initialize I2C for LCD
+  Wire.begin(D2, D1);  // SDA = D2, SCL = D1
+  delay(100);
+  
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Irrigation");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing...");
+  Serial.println("[OK] LCD display initialized");
+  
+  delay(2000);
+  
+  // Connect to WiFi
+  connectWiFi();
+  
+  // Initialize ThingSpeak
+  ThingSpeak.begin(client);
+  Serial.println("[OK] ThingSpeak initialized");
+  
+  // Initial sensor readings
+  currentMoisture = readMoisture();
+  currentTemperature = dht.readTemperature();
+  
+  // Run initial Cuckoo Search
+  Serial.println("\n[INFO] Running initial Cuckoo Search algorithm...");
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Running CS...");
+  lcd.setCursor(0, 1);
+  lcd.print("Please wait...");
+  
+  runCuckooSearch();
+  
+  Serial.println("\n[OK] System initialization complete!");
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("System Ready!");
+  lcd.setCursor(0, 1);
+  lcd.print(recommendedCrop);
+  delay(3000);
+}
+
+// ==================== MAIN LOOP ====================
+void loop() {
+  // Read sensors
+  currentMoisture = readMoisture();
+  currentTemperature = dht.readTemperature();
+  
+  // Check if temperature reading is valid
+  if (isnan(currentTemperature)) {
+    Serial.println("[ERROR] Failed to read from DHT sensor!");
+    currentTemperature = -99.9;
+    dht.begin();  // Reinitialize
+  }
+  
+  // Display on Serial Monitor
+  Serial.println("\n--- Sensor Readings ---");
+  Serial.print("Moisture: "); Serial.print(currentMoisture);
+  Serial.print(" ("); Serial.print(currentMoisture * 100 / 1023); Serial.println("%)");
+  Serial.print("Temperature: "); Serial.print(currentTemperature); Serial.println(" °C");
+  Serial.print("Recommended Crop: "); Serial.println(recommendedCrop);
+  
+  // Display on LCD
+  displayLCD(currentMoisture, currentTemperature);
+  
+  // Control pump (only if sensors are working)
+  bool pumpStatus = false;
+  if (currentMoisture > 0 && currentTemperature != -99.9) {
+    pumpStatus = controlPump(currentMoisture);
+  } else {
+    Serial.println("[ERROR] Sensor readings invalid, pump OFF for safety");
+    digitalWrite(RELAY_PIN, LOW);
+  }
+  
+  // Run Cuckoo Search periodically (every 5 minutes)
+  if (millis() - lastCSUpdate >= csUpdateInterval) {
+    lastCSUpdate = millis();
+    Serial.println("\n[INFO] Running periodic Cuckoo Search...");
+    
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Optimizing...");
+    lcd.setCursor(0, 1);
+    lcd.print("CS Algorithm");
+    
+    runCuckooSearch();
+    
+    Serial.println("\n=== CROP RECOMMENDATION ===");
+    Serial.print("Best Crop: "); Serial.println(recommendedCrop);
+    Serial.print("Water Req: "); Serial.print(optimalWaterAmount); Serial.println(" L/day");
+    Serial.println("===========================\n");
+  }
+  
+  // Send data to ThingSpeak (every 20 seconds)
+  if (millis() - lastUpdate >= updateInterval) {
+    lastUpdate = millis();
+    sendToThingSpeak(currentMoisture, currentTemperature, pumpStatus);
+  }
+  
+  delay(2000);
+}
+
+// ==================== WiFi Connection ====================
+void connectWiFi() {
+  Serial.print("[WIFI] Connecting to: ");
+  Serial.println(ssid);
+  
+  WiFi.begin(ssid, password);
+  WiFi.mode(WIFI_STA);
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[OK] WiFi Connected!");
+    Serial.print("[INFO] IP Address: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("[INFO] Signal: ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+  } else {
+    Serial.println("\n[ERROR] WiFi Connection Failed!");
+    Serial.println("[INFO] System will continue without cloud features");
+  }
+}
+
+// ==================== Read Moisture Sensor ====================
+int readMoisture() {
+  int total = 0;
+  int validReadings = 0;
+  
+  for (int i = 0; i < 10; i++) {
+    int reading = analogRead(MOISTURE_PIN);
+    if (reading >= 0 && reading <= 1023) {
+      total += reading;
+      validReadings++;
+    }
+    delay(10);
+  }
+  
+  if (validReadings == 0) {
+    Serial.println("[ERROR] No valid moisture readings!");
+    return 0;
+  }
+  
+  return total / validReadings;
+}
+
+// ==================== Pump Control ====================
+bool controlPump(int moisture) {
+  static bool pumpState = false;
+  
+  if (moisture > DRY_SOIL_THRESHOLD) {
+    digitalWrite(RELAY_PIN, HIGH);
+    pumpState = true;
+    Serial.println("💧 PUMP ON - Soil is DRY");
+  } else if (moisture < WET_SOIL_THRESHOLD) {
+    digitalWrite(RELAY_PIN, LOW);
+    pumpState = false;
+    Serial.println("🛑 PUMP OFF - Soil is WET");
+  } else {
+    Serial.print("⚖️  PUMP: ");
+    Serial.println(pumpState ? "ON (Maintaining)" : "OFF (Maintaining)");
+  }
+  
+  return pumpState;
+}
+
+// ==================== LCD Display ====================
+void displayLCD(int moisture, float temp) {
+  lcd.clear();
+  
+  // Line 1: Moisture and Temperature
+  lcd.setCursor(0, 0);
+  lcd.print("M:");
+  lcd.print(moisture * 100 / 1023);
+  lcd.print("% T:");
+  if (temp == -99.9) {
+    lcd.print("ERR");
+  } else {
+    lcd.print((int)temp);
+    lcd.print("C");
+  }
+  
+  // Line 2: Pump Status and Crop
+  lcd.setCursor(0, 1);
+  if (digitalRead(RELAY_PIN) == HIGH) {
+    lcd.print("P:OFF ");
+  } else {
+    lcd.print("P:ON");
+  }
+  
+  // Show recommended crop (first 5 characters)
+  lcd.setCursor(6, 1);
+  String cropShort = recommendedCrop.substring(0, min(5, (int)recommendedCrop.length()));
+  lcd.print(cropShort);
+  
+  // WiFi status
+  lcd.setCursor(12, 1);
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.print("W:OK");
+  } else {
+    lcd.print("W:NO");
+  }
+}
+
+// ==================== ThingSpeak Upload ====================
+void sendToThingSpeak(int moisture, float temp, bool pump) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WARN] WiFi not connected. Attempting reconnect...");
+    connectWiFi();
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[ERROR] Failed to reconnect. Skipping ThingSpeak update.");
+      return;
+    }
+  }
+  
+  // Set fields
+  ThingSpeak.setField(1, moisture);
+  ThingSpeak.setField(2, temp);
+  ThingSpeak.setField(3, pump ? 1 : 0);
+  
+  // Add status message with crop recommendation
+  String statusMsg = recommendedCrop + " | " + (pump ? "ON" : "OFF");
+  ThingSpeak.setStatus(statusMsg);
+  
+  // Write to ThingSpeak
+  int response = ThingSpeak.writeFields(channelID, writeAPIKey);
+  
+  if (response == 200) {
+    Serial.println("☁️  Data sent to ThingSpeak successfully!");
+  } else {
+    Serial.print("❌ Error sending data. HTTP code: ");
+    Serial.println(response);
+  }
+}
+
+// ==================== CUCKOO SEARCH ALGORITHM ====================
+void runCuckooSearch() {
+  Serial.println("\n╔════════════════════════════════════╗");
+  Serial.println("║   CUCKOO SEARCH OPTIMIZATION       ║");
+  Serial.println("╚════════════════════════════════════╝");
+  
+  // Initialize nests (crop indices)
+  int nests[NUM_NESTS];
+  float fitness[NUM_NESTS];
+  
+  // Random initialization
+  for (int i = 0; i < NUM_NESTS; i++) {
+    nests[i] = random(0, NUM_CROPS);
+    fitness[i] = calculateFitness(nests[i], currentMoisture, currentTemperature);
+  }
+  
+  // Find initial best
+  int bestNestIndex = 0;
+  float bestFitness = fitness[0];
+  for (int i = 1; i < NUM_NESTS; i++) {
+    if (fitness[i] > bestFitness) {
+      bestFitness = fitness[i];
+      bestNestIndex = i;
+    }
+  }
+  
+  Serial.print("Initial Best: ");
+  Serial.print(cropDatabase[nests[bestNestIndex]].name);
+  Serial.print(" (Fitness: ");
+  Serial.print(bestFitness, 4);
+  Serial.println(")");
+  
+  // Main Cuckoo Search loop
+  for (int iter = 0; iter < MAX_ITERATIONS; iter++) {
+    // Generate new solution via Lévy flight
+    int randomIndex = random(0, NUM_NESTS);
+    int cuckooNest = nests[randomIndex];
+    float levy = levyFlight();
+    int newCropIndex = (int)(cuckooNest + levy * NUM_CROPS) % NUM_CROPS;
+    if (newCropIndex < 0) newCropIndex += NUM_CROPS;
+    
+    // Evaluate new solution
+    float newFitness = calculateFitness(newCropIndex, currentMoisture, currentTemperature);
+    
+    // Choose a random nest to compare
+    int compareIndex = random(0, NUM_NESTS);
+    
+    // Replace if better
+    if (newFitness > fitness[compareIndex]) {
+      nests[compareIndex] = newCropIndex;
+      fitness[compareIndex] = newFitness;
+      
+      // Update global best
+      if (newFitness > bestFitness) {
+        bestFitness = newFitness;
+        bestNestIndex = compareIndex;
+        
+        Serial.print("Iter "); Serial.print(iter);
+        Serial.print(": New Best - ");
+        Serial.print(cropDatabase[newCropIndex].name);
+        Serial.print(" (Fitness: ");
+        Serial.print(newFitness, 4);
+        Serial.println(")");
+      }
+    }
+    
+    // Abandon worst nests (discovery)
+    int numAbandon = (int)(DISCOVERY_RATE * NUM_NESTS);
+    for (int a = 0; a < numAbandon; a++) {
+      // Find worst nest
+      int worstIndex = 0;
+      float worstFitness = fitness[0];
+      for (int j = 1; j < NUM_NESTS; j++) {
+        if (fitness[j] < worstFitness) {
+          worstFitness = fitness[j];
+          worstIndex = j;
+        }
+      }
+      
+      // Replace with new random solution
+      nests[worstIndex] = random(0, NUM_CROPS);
+      fitness[worstIndex] = calculateFitness(nests[worstIndex], currentMoisture, currentTemperature);
+    }
+    
+    // Progress indicator every 10 iterations
+    if (iter % 10 == 0 && iter > 0) {
+      Serial.print("Progress: ");
+      Serial.print((iter * 100) / MAX_ITERATIONS);
+      Serial.println("%");
+    }
+  }
+  
+  // Final result
+  int bestCropIndex = nests[bestNestIndex];
+  recommendedCrop = String(cropDatabase[bestCropIndex].name);
+  optimalWaterAmount = cropDatabase[bestCropIndex].waterRequirement;
+  
+  Serial.println("\n╔════════════════════════════════════╗");
+  Serial.println("║      OPTIMIZATION COMPLETE         ║");
+  Serial.println("╚════════════════════════════════════╝");
+  Serial.print("🌟 Optimal Crop: ");
+  Serial.println(recommendedCrop);
+  Serial.print("💧 Water Need: ");
+  Serial.print(optimalWaterAmount);
+  Serial.println(" L/day");
+  Serial.print("📊 Fitness Score: ");
+  Serial.println(bestFitness, 4);
+  Serial.println();
+}
+
+// ==================== Fitness Function ====================
+float calculateFitness(int cropIndex, int moisture, float temp) {
+  Crop crop = cropDatabase[cropIndex];
+  
+  // 1. Moisture suitability score (0-1)
+  float moistureScore = 0;
+  if (moisture >= crop.moistureMin && moisture <= crop.moistureMax) {
+    moistureScore = 1.0;  // Perfect range
+  } else if (moisture < crop.moistureMin) {
+    float diff = crop.moistureMin - moisture;
+    moistureScore = max(0.0, 1.0 - (diff / 300.0));
+  } else {
+    float diff = moisture - crop.moistureMax;
+    moistureScore = max(0.0, 1.0 - (diff / 300.0));
+  }
+  
+  // 2. Temperature suitability score (0-1)
+  float tempScore = 0;
+  if (temp >= crop.tempMin && temp <= crop.tempMax) {
+    tempScore = 1.0;  // Perfect range
+  } else if (temp < crop.tempMin) {
+    float diff = crop.tempMin - temp;
+    tempScore = max(0.0, 1.0 - (diff / 10.0));
+  } else {
+    float diff = temp - crop.tempMax;
+    tempScore = max(0.0, 1.0 - (diff / 10.0));
+  }
+  
+  // 3. Water efficiency score (prefer lower water requirements in dry conditions)
+  float waterScore = 1.0 - (crop.waterRequirement / 5.0);
+  waterScore = constrain(waterScore, 0.0, 1.0);
+  
+  // 4. Combined fitness with weights
+  float w1 = 0.5;  // Moisture weight (most important)
+  float w2 = 0.3;  // Temperature weight
+  float w3 = 0.2;  // Water efficiency weight
+  
+  float fitness = w1 * moistureScore + w2 * tempScore + w3 * waterScore;
+  fitness *= crop.yieldFactor;  // Scale by expected yield
+  
+  return fitness;
+}
+
+// ==================== Lévy Flight ====================
+float levyFlight() {
+  // Simplified Lévy flight using Mantegna's method
+  float sigma_u = pow(
+    (tgamma(1 + LEVY_EXPONENT) * sin(PI * LEVY_EXPONENT / 2)) / 
+    (tgamma((1 + LEVY_EXPONENT) / 2) * LEVY_EXPONENT * pow(2, (LEVY_EXPONENT - 1) / 2)),
+    1 / LEVY_EXPONENT
+  );
+  
+  float u = (random(-1000, 1001) / 1000.0) * sigma_u;
+  float v = (random(-1000, 1001) / 1000.0);
+  
+  if (v == 0) v = 0.001;  // Avoid division by zero
+  
+  float step = u / pow(abs(v), 1 / LEVY_EXPONENT);
+  
+  return step * 0.01;  // Scale factor for reasonable step size
+}
+
+// ==================== END OF CODE ====================
